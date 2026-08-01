@@ -6,6 +6,7 @@ from icon_constants import STATUS_ICON_HEIGHT, NETWORK_ICON_CENTER_SCALE
 
 # Map signal level (1=weak, 2=medium, 3=strong) to icon file name.
 WIFI_LEVEL_ICONS = {
+    0: "wifi.png",
     1: "wifi-weak.png",
     2: "wifi-medium.png",
     3: "wifi-strong.png",
@@ -25,8 +26,8 @@ class WifiStatusIcon:
             level = int(signal_level)
         except (TypeError, ValueError):
             level = 0
-        if level < 1:
-            level = 1
+        if level < 0:
+            level = 0
         elif level > 3:
             level = 3
         self.signal_level = level
@@ -47,6 +48,11 @@ class WifiStatusIcon:
         paste_x = x + (self.icon_width - self.icon_image.width) // 2
         paste_y = y + (self.icon_height - self.icon_image.height) // 2
         draw._image.paste(self.icon_image, (paste_x, paste_y), self.icon_image)
+        if self.signal_level == 0:
+            draw.line(
+                [(x + 2, y + 2), (x + self.icon_width - 2, y + self.icon_height - 2)],
+                fill=(255, 69, 58, 255), width=2,
+            )
 
     @classmethod
     def _get_source_icon(cls, icon_name):

@@ -196,7 +196,60 @@ body {
   background: #000;
   border-top: 1px solid #262626;
   position: relative;
-  z-index: 1;
+  z-index: 6;
+}
+
+.screen-inner.compact .header {
+  height: 52px;
+}
+
+.screen-inner.compact .header-visual-row {
+  display: none;
+}
+
+.screen-inner.compact .body {
+  height: calc(280px - 52px);
+}
+
+.screen-inner.compact .music-progress.visible + .body {
+  height: calc(280px - 52px - 18px);
+}
+
+.screen-inner.compact .body:has(+ .approval-bar.visible) {
+  height: calc(280px - 52px - 38px);
+}
+
+.screen-inner.compact .music-progress.visible + .body:has(+ .approval-bar.visible) {
+  height: calc(280px - 52px - 18px - 38px);
+}
+
+.status-icon.offline {
+  opacity: 0.65;
+  filter: sepia(1) saturate(8) hue-rotate(315deg);
+}
+
+.approval-progress-track {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 4px;
+  height: 3px;
+  border-radius: 2px;
+  background: #373737;
+  display: none;
+  overflow: hidden;
+}
+
+.approval-progress-track.visible {
+  display: block;
+}
+
+.approval-progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: #30d158;
+  transition: width 50ms linear;
 }
 
 .approval-bar.visible {

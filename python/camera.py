@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from utils import ImageUtils
 
@@ -240,6 +240,22 @@ class CameraThread(threading.Thread):
         if image.mode != "RGB":
             image = image.convert("RGB")
         image = image.resize((self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT), Image.LANCZOS)
+        draw = ImageDraw.Draw(image, "RGBA")
+        hint = "Photo attached" if self.capture_image is not None else "Tap: capture   Hold: exit"
+        font = ImageFont.load_default()
+        hint_bbox = draw.textbbox((0, 0), hint, font=font)
+        hint_w = hint_bbox[2] - hint_bbox[0]
+        bar_h = 24
+        draw.rectangle(
+            (0, self.whisplay.LCD_HEIGHT - bar_h, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT),
+            fill=(0, 0, 0, 180),
+        )
+        draw.text(
+            ((self.whisplay.LCD_WIDTH - hint_w) // 2, self.whisplay.LCD_HEIGHT - 17),
+            hint,
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
         pixel_bytes = ImageUtils.image_to_rgb565(
             image,
             self.whisplay.LCD_WIDTH,

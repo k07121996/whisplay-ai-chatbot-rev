@@ -212,6 +212,8 @@ export class WebDisplayServer implements WebAudioBridgeServer {
       music_progress: this.currentStatus.music_progress,
       music_duration_ms: this.currentStatus.music_duration_ms,
       approval_mode: this.currentStatus.approval_mode,
+      approval_progress: this.currentStatus.approval_progress,
+      button_hint: this.currentStatus.button_hint,
     };
   }
 

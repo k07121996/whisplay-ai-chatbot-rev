@@ -1,4 +1,5 @@
 const statusText = document.getElementById("statusText");
+const screenInner = document.querySelector(".screen-inner");
 const emojiText = document.getElementById("emojiText");
 const headerVisualRow = document.getElementById("headerVisualRow");
 const textContent = document.getElementById("textContent");
@@ -21,6 +22,9 @@ const dim = document.getElementById("dim");
 const imageLayer = document.getElementById("imageLayer");
 const imageDisplay = document.getElementById("imageDisplay");
 const approvalBar = document.getElementById("approvalBar");
+const buttonHint = document.getElementById("buttonHint");
+const approvalProgressTrack = document.getElementById("approvalProgressTrack");
+const approvalProgressFill = document.getElementById("approvalProgressFill");
 
 let scrollTop = 0;
 let scrollSpeed = 0;
@@ -50,8 +54,11 @@ const WIFI_LEVEL_SRC = {
 function updateWifiIcon(level) {
   const numeric = typeof level === "number" ? level : parseInt(level, 10);
   if (!Number.isFinite(numeric) || numeric <= 0) {
-    return false;
+    wifiIcon.setAttribute("src", "/img/wifi.png");
+    wifiIcon.classList.add("offline");
+    return true;
   }
+  wifiIcon.classList.remove("offline");
   const clamped = Math.min(3, Math.max(1, Math.round(numeric)));
   const src = WIFI_LEVEL_SRC[clamped];
   if (wifiIcon.getAttribute("src") !== src) {
@@ -360,9 +367,19 @@ function applyState(data) {
   if (!data || !data.ready) return;
 
   const status = data.status || "";
+  const compactStatuses = new Set([
+    "answering", "answering...", "thinking", "recognizing",
+    "confirm", "allowed", "denied", "error", "too short",
+  ]);
+  screenInner.classList.toggle("compact", compactStatuses.has(status.toLowerCase()));
   statusText.textContent = status;
   emojiText.textContent = data.emoji || "";
-  approvalBar.classList.toggle("visible", Boolean(data.approval_mode));
+  const hint = data.button_hint || "";
+  approvalBar.classList.toggle("visible", Boolean(data.approval_mode || hint));
+  buttonHint.textContent = hint;
+  const approvalProgress = Number(data.approval_progress);
+  approvalProgressTrack.classList.toggle("visible", Boolean(data.approval_mode));
+  approvalProgressFill.style.width = `${Math.max(0, Math.min(1, approvalProgress || 0)) * 100}%`;
   updateText(data.text || "", data.scroll_sync, data.scroll_speed, data.tool_placeholders);
   updateTerminalText(data.terminal_text || "");
   updateTextInputState(data.text_input_enabled, status);

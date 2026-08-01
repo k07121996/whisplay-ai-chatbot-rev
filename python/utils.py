@@ -161,14 +161,14 @@ class TextUtils:
     return 0, 0
   
   @staticmethod
-  def draw_mixed_text(draw, image, text, font, start_xy):
+  def draw_mixed_text(draw, image, text, font, start_xy, fill=(255, 255, 255)):
     x, y = start_xy
-    add_img = TextUtils.get_line_img(text, font)
+    add_img = TextUtils.get_line_img(text, font, fill)
     image.paste(add_img, (x, y), add_img)
-        
+
   @staticmethod
-  def get_line_img(text, font):
-    cache_key = (font.getname(), font.size, text)
+  def get_line_img(text, font, fill=(255, 255, 255)):
+    cache_key = (font.getname(), font.size, text, fill)
     if cache_key in line_image_cache:
       return line_image_cache[cache_key]
     x, y = 0, 0
@@ -188,7 +188,7 @@ class TextUtils:
           img.paste(emoji_img, (x, emoji_y), emoji_img)
           x += emoji_img.width
       else:
-        draw.text((x, y), char, font=font, fill=(255, 255, 255))
+        draw.text((x, y), char, font=font, fill=fill)
         char_width = TextUtils.get_char_size(font, char)[0]
         x += char_width
     line_image_cache[cache_key] = img
@@ -210,20 +210,48 @@ class TextUtils:
 
   @staticmethod
   def wrap_text(draw, text, font, max_width):
+    """Wrap text without splitting ordinary words when a break is available.
+
+    CJK text and single tokens wider than the display still fall back to
+    character wrapping so every rendered line remains within ``max_width``.
+    """
     lines = []
     current_line = ""
     current_width = 0
     for char in text:
-      test_line = current_line + char
       char_width = TextUtils.get_char_size(font, char)[0]
-      current_width += char_width
-      w = current_width
-      if w <= max_width:
-        current_line = test_line
-      else:
+      if not current_line or current_width + char_width <= max_width:
+        current_line += char
+        current_width += char_width
+        continue
+
+      if char.isspace():
+        lines.append(current_line.rstrip())
+        current_line = ""
+        current_width = 0
+        continue
+
+      # Prefer the most recent whitespace boundary. This moves the complete
+      # word to the next line instead of breaking it in the middle.
+      break_at = max(current_line.rfind(" "), current_line.rfind("\t"))
+      if break_at >= 0:
+        completed = current_line[:break_at].rstrip()
+        remainder = current_line[break_at + 1:].lstrip()
+        if completed:
+          lines.append(completed)
+        current_line = remainder + char
+        current_width = sum(
+          TextUtils.get_char_size(font, item)[0]
+          for item in current_line
+        )
+        continue
+
+      # No legal word boundary exists (CJK or an overlong token), so a
+      # character-level break is the only way to avoid horizontal clipping.
+      if current_line:
         lines.append(current_line)
-        current_line = char
-        current_width = char_width
+      current_line = char.lstrip() if char.isspace() else char
+      current_width = TextUtils.get_char_size(font, current_line)[0] if current_line else 0
     if current_line:
-      lines.append(current_line)
+      lines.append(current_line.rstrip())
     return lines

@@ -41,18 +41,50 @@ import { DEFAULT_EMOJI } from "../../utils";
 import { isMusicPlaying, getCurrentTrackTitle, stopMusicPlayback, startPendingMusicPlayback, onMusicTrackChange, onMusicPlaybackEnd } from "../../device/music-player";
 import { autoSaveExchange, prepareMemoryPrompt } from "../../config/local-memory";
 
+let idleDimTimer: NodeJS.Timeout | null = null;
+
 export const flowStates: Record<FlowName, FlowStateHandler> = {
   sleep: (ctx: ChatFlowContext) => {
+    let pendingTalkTimer: NodeJS.Timeout | null = null;
+    if (idleDimTimer) {
+      clearTimeout(idleDimTimer);
+      idleDimTimer = null;
+    }
+    const cancelPendingTalk = () => {
+      if (pendingTalkTimer) {
+        clearTimeout(pendingTalkTimer);
+        pendingTalkTimer = null;
+      }
+    };
+    const wakeDisplay = () => {
+      if (idleDimTimer) {
+        clearTimeout(idleDimTimer);
+        idleDimTimer = null;
+      }
+      display({ brightness: 100 });
+    };
     onButtonPressed(() => {
+      wakeDisplay();
       resetCameraModeControl();
       // Stop any playing music when waking up
       stopMusicPlayback();
-      ctx.transitionTo("listening");
+      if (!ctx.enableCamera) {
+        ctx.transitionTo("listening");
+        return;
+      }
+      // Give a double-click time to resolve before opening the microphone.
+      pendingTalkTimer = setTimeout(() => {
+        pendingTalkTimer = null;
+        if (ctx.currentFlowName === "sleep" && isButtonDown()) {
+          ctx.transitionTo("listening");
+        }
+      }, 260);
     });
-    onButtonReleased(noop);
+    onButtonReleased(cancelPendingTalk);
     onCameraModeExit(null);
     onTextInput((text: string) => {
       if (ctx.currentFlowName !== "sleep") return;
+      wakeDisplay();
       ctx.answerId += 1;
       ctx.asrText = text;
       display({ status: "recognizing", text, text_input_enabled: false });
@@ -63,6 +95,8 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
         "YYYYMMDD-HHmmss",
       )}.jpg`;
       onButtonDoubleClick(() => {
+        cancelPendingTalk();
+        wakeDisplay();
         enterCameraMode(captureImgPath);
         ctx.transitionTo("camera");
       });
@@ -72,13 +106,33 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
       emoji: "😴",
       RGB: "#000055",
       rag_icon_visible: false,
+      button_hint: ctx.enableCamera
+        ? "Hold: talk   Double-click: camera"
+        : "Hold: talk   Release: send",
       ...(getCurrentStatus().text.endsWith("Listening...") || !getCurrentStatus().text
         ? {
-          text: `Long Press the button to say something${ctx.enableCamera ? ",\ndouble click to launch camera" : ""
+          text: `Hold to talk, then release to send${ctx.enableCamera ? ".\nDouble-click for camera" : ""
             }.`,
         }
         : {}),
     });
+    const parsedIdleDimMs = parseInt(process.env.WHISPLAY_IDLE_DIM_MS || "30000", 10);
+    const parsedIdleBrightness = parseInt(
+      process.env.WHISPLAY_IDLE_BRIGHTNESS || "25",
+      10,
+    );
+    const idleDimMs = Number.isFinite(parsedIdleDimMs)
+      ? Math.max(5000, parsedIdleDimMs)
+      : 30000;
+    const idleBrightness = Number.isFinite(parsedIdleBrightness)
+      ? Math.min(100, Math.max(0, parsedIdleBrightness))
+      : 25;
+    idleDimTimer = setTimeout(() => {
+      idleDimTimer = null;
+      if (ctx.currentFlowName === "sleep" && !isButtonDown()) {
+        display({ brightness: idleBrightness });
+      }
+    }, idleDimMs);
   },
   camera: (ctx: ChatFlowContext) => {
     onButtonDoubleClick(null);
@@ -106,6 +160,7 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
       status: "camera",
       emoji: "📷",
       RGB: "#00ff88",
+      button_hint: "Tap: capture   Hold: exit",
     });
   },
   music: (ctx: ChatFlowContext) => {
@@ -148,6 +203,7 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
         (isMusicPlaying() && trackTitle
           ? `Now playing: ${trackTitle}`
           : "Music mode. Press the button to talk."),
+      button_hint: "Hold: talk",
       rag_icon_visible: false,
     });
   },
@@ -177,7 +233,19 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
         console.log("[listening] Button released too quickly, returning to sleep");
         shouldIgnoreRecordingResult = true;
         stop();
-        ctx.transitionTo("sleep");
+        onButtonReleased(noop);
+        display({
+          status: "Too short",
+          emoji: "⏱️",
+          text: "Hold the button a little longer.",
+          RGB: "#ffb000",
+          button_hint: "Hold: talk   Release: send",
+        });
+        setTimeout(() => {
+          if (ctx.currentFlowName === "listening") {
+            ctx.transitionTo("sleep");
+          }
+        }, 900);
         return;
       }
       stop();
@@ -202,6 +270,7 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
       RGB: "#00ff00",
       text: "Listening...",
       rag_icon_visible: false,
+      button_hint: "Release: send",
     });
   },
   wake_listening: (ctx: ChatFlowContext) => {
@@ -522,6 +591,7 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
     let pressStartedAt = 0;
     let finished = false;
     let timeout: NodeJS.Timeout | null = null;
+    let progressTimer: NodeJS.Timeout | null = null;
     const parsedLongPressMs = parseInt(
       process.env.WHISPLAY_IM_APPROVAL_LONG_PRESS_MS || "900",
       10,
@@ -536,6 +606,9 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
       if (timeout) {
         clearTimeout(timeout);
       }
+      if (progressTimer) {
+        clearInterval(progressTimer);
+      }
       request.respond(approved);
       ctx.pendingApprovalRequest = null;
       display({
@@ -544,6 +617,8 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
         text: approved ? "Operation allowed." : "Operation denied.",
         RGB: approved ? "#00c8a3" : "#ff3030",
         approval_mode: false,
+        approval_progress: -1,
+        button_hint: "",
         scroll_speed: 0,
       });
       setTimeout(() => {
@@ -556,10 +631,19 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
     timeout = setTimeout(() => finish(false), request.timeoutMs);
     onButtonPressed(() => {
       pressStartedAt = Date.now();
+      progressTimer = setInterval(() => {
+        const progress = Math.min(1, (Date.now() - pressStartedAt) / longPressMs);
+        display({ approval_progress: progress });
+        if (progress >= 1 && progressTimer) {
+          clearInterval(progressTimer);
+          progressTimer = null;
+          display({ button_hint: "Release: allow" });
+        }
+      }, 50);
     });
     onButtonReleased(() => {
       const pressDuration = Date.now() - pressStartedAt;
-      finish(pressDuration < longPressMs);
+      finish(pressDuration >= longPressMs);
     });
 
     const lines = compact([
@@ -572,6 +656,8 @@ export const flowStates: Record<FlowName, FlowStateHandler> = {
       text: lines.join("\n\n"),
       RGB: "#ffb000",
       approval_mode: true,
+      approval_progress: 0,
+      button_hint: "Tap: deny   Hold: allow",
       text_input_enabled: false,
       scroll_speed: 2,
       image: "",

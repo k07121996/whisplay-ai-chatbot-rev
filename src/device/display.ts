@@ -39,6 +39,8 @@ export interface Status {
   music_progress: number | undefined;
   music_duration_ms: number | undefined;
   approval_mode: boolean;
+  approval_progress: number;
+  button_hint: string;
 }
 
 export class WhisplayDisplay {
@@ -65,6 +67,8 @@ export class WhisplayDisplay {
     music_progress: undefined,
     music_duration_ms: undefined,
     approval_mode: false,
+    approval_progress: -1,
+    button_hint: "",
   };
 
   private client = null as Socket | null;
@@ -415,6 +419,8 @@ export class WhisplayDisplay {
       music_progress,
       music_duration_ms,
       approval_mode,
+      approval_progress,
+      button_hint,
     } = {
       ...this.currentStatus,
       ...normalizedStatus,
@@ -447,9 +453,10 @@ export class WhisplayDisplay {
     this.currentStatus.music_progress = music_progress;
     this.currentStatus.music_duration_ms = music_duration_ms;
     this.currentStatus.approval_mode = approval_mode;
+    this.currentStatus.approval_progress = approval_progress;
+    this.currentStatus.button_hint = button_hint;
     
     const changedValuesObj = Object.fromEntries(changedValues);
-    changedValuesObj.brightness = 100;
     if (
       isTextChanged &&
       typeof changedValuesObj.text === "string" &&

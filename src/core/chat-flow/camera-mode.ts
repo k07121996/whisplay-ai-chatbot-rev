@@ -41,6 +41,7 @@ export function enterCameraMode(captureImgPath: string): void {
   resetCameraModeControl();
   display({
     camera_mode: true,
+    button_hint: "Tap: capture   Hold: exit",
     capture_image_path: captureImgPath,
   });
 }
@@ -69,7 +70,11 @@ export function handleCameraModeRelease(): void {
   }
 
   if (cameraModePressAt > 0 && duration <= CAMERA_LONG_PRESS_MS) {
-    display({ camera_capture: true });
+    display({
+      camera_capture: true,
+      status: "Captured",
+      button_hint: "Photo attached",
+    });
     if (cameraModeExitAfterCaptureTimer) {
       clearTimeout(cameraModeExitAfterCaptureTimer);
     }

@@ -237,6 +237,17 @@ class ChatFlow implements ChatFlowContext {
       stopMusicPlayback();
     }
     console.log(`[${getCurrentTimeTag()}] switch to:`, flowName);
+    const defaultButtonHints: Partial<Record<FlowName, string>> = {
+      asr: "Press: ask something else",
+      answer: "Press: interrupt and talk",
+      image: "Press: talk",
+      external_answer: "Press: interrupt and talk",
+      wake_listening: "Press: push-to-talk",
+    };
+    display({
+      button_hint: defaultButtonHints[flowName] || "",
+      brightness: 100,
+    });
     this.stateMachine.transitionTo(flowName);
     display({ text_input_enabled: flowName === "sleep" });
   };

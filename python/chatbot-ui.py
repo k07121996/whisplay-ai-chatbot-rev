@@ -1,4 +1,4 @@
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageSequence, ImageFilter
 import os
 import time
 import socket
@@ -26,7 +26,7 @@ scroll_thread = None
 scroll_stop_event = threading.Event()
 
 status_font_size=20
-emoji_font_size=40
+emoji_font_size=44
 battery_font_size=13
 IDLE_RENDER_INTERVAL = 0.5
 MAX_MAIN_TEXT_CHARS = 2200
@@ -44,6 +44,26 @@ TERMINAL_FG = (80, 255, 120, 255)
 TERMINAL_MARGIN_X = 8
 TERMINAL_MAX_LINES = 5
 
+# Visual system: warm-graphite surfaces + a state accent that mirrors the RGB
+# LED color already sent by the app (see `current_accent_color` below), so the
+# screen and the LED always agree on "what's happening".
+DEV_BG = (16, 17, 22, 255)
+DEV_SURFACE = (25, 27, 34)
+DEV_TEXT = (241, 238, 231)
+ACCENT_IDLE = (122, 128, 136)
+STATUS_CHIP_FG = (11, 13, 16)
+EMOJI_FONT_SIZE_COMPACT = 26
+EMOJI_FONT_SIZE_COMPACT_TERMINAL = 16
+STATUS_CHIP_FONT_SIZE = 13
+PULSE_PERIOD = 2.0
+PULSE_PERIOD_SLOW = 3.6
+SPIN_PERIOD = 0.9
+
+
+def _mix(color_a, color_b, t):
+    return tuple(int(a + (b - a) * t) for a, b in zip(color_a, color_b))
+
+
 def apply_tool_placeholders(text):
     def replace(match):
         value = current_tool_placeholders.get(match.group(1), "")
@@ -58,6 +78,7 @@ current_terminal_text = ""
 current_tool_placeholders = {}
 current_battery_level = 100
 current_battery_color = ColorUtils.get_rgb255_from_any("#55FF00")
+current_accent_color = ACCENT_IDLE
 current_scroll_top = 0
 DEFAULT_SCROLL_SPEED = 0.25
 MAX_SCROLL_SPEED = 0.5
@@ -78,6 +99,8 @@ current_image_icon_visible = False
 current_music_progress = None
 current_music_duration_ms = None
 current_approval_mode = False
+current_approval_progress = -1.0
+current_button_hint = ""
 camera_mode = False
 camera_capture_image_path = ""
 camera_thread = None
@@ -95,17 +118,19 @@ class RenderThread(threading.Thread):
         super().__init__()
         self.whisplay = whisplay
         self.font_path = font_path
+        self.font_path_regular = self._resolve_regular_font_path(font_path)
         self.fps = fps
         self.render_init_screen()
-        # Clear logo after 1 second and start running loop
-        time.sleep(1)
         self.running = True
         self.status_font = ImageFont.truetype(self.font_path, status_font_size)
+        self.status_chip_font = ImageFont.truetype(self.font_path, STATUS_CHIP_FONT_SIZE)
         self.emoji_font = ImageFont.truetype(self.font_path, emoji_font_size)
+        self.emoji_font_compact = ImageFont.truetype(self.font_path, EMOJI_FONT_SIZE_COMPACT)
+        self.emoji_font_compact_terminal = ImageFont.truetype(self.font_path, EMOJI_FONT_SIZE_COMPACT_TERMINAL)
         self.battery_font = ImageFont.truetype(self.font_path, battery_font_size)
-        self.main_text_font = ImageFont.truetype(self.font_path, 20)
+        self.main_text_font = ImageFont.truetype(self.font_path_regular, 15)
         self.tool_tag_font = ImageFont.truetype(self.font_path, 17)
-        self.terminal_text_font = ImageFont.truetype(self.font_path, 8)
+        self.terminal_text_font = ImageFont.truetype(self.font_path, 10)
         self.music_time_font = ImageFont.truetype(self.font_path, 10)
         self.main_text_line_height = self.main_text_font.getmetrics()[0] + self.main_text_font.getmetrics()[1]
         self.text_cache_image = None
@@ -115,15 +140,49 @@ class RenderThread(threading.Thread):
         self.main_text_cache_char_offset = 0
         self.pending_auto_scroll_after_hold = False
         self.render_event = threading.Event()
+        self._header_bg_cache = {}
+        self._emoji_glow_cache = {}
+
+    @staticmethod
+    def _resolve_regular_font_path(bold_path):
+        """Best-effort lookup of a Regular-weight sibling next to a Bold font file.
+
+        Body text reads better at Regular weight; falls back to the Bold path
+        (today's behavior) when no Regular file is present, so this never
+        errors out on installs that only downloaded the Bold weight.
+        """
+        if "Bold" not in bold_path:
+            return bold_path
+        candidate = bold_path.replace("Bold", "Regular")
+        return candidate if os.path.exists(candidate) else bold_path
 
     def render_init_screen(self):
-        # Display logo on startup
+        # Play the boot animation once (paced by each frame's own GIF duration),
+        # then hand off to the normal render loop.
+        whisplay.set_backlight(100)
+        gif_path = os.path.join("img", "logo.gif")
+        if os.path.exists(gif_path):
+            try:
+                with Image.open(gif_path) as gif:
+                    for frame in ImageSequence.Iterator(gif):
+                        frame_start = time.time()
+                        duration_s = frame.info.get("duration", 70) / 1000.0
+                        rgb565_data = ImageUtils.image_to_rgb565(
+                            frame.convert("RGBA"), whisplay.LCD_WIDTH, whisplay.LCD_HEIGHT
+                        )
+                        whisplay.draw_image(0, 0, whisplay.LCD_WIDTH, whisplay.LCD_HEIGHT, rgb565_data)
+                        remaining = duration_s - (time.time() - frame_start)
+                        if remaining > 0:
+                            time.sleep(remaining)
+                return
+            except Exception as e:
+                print(f"[Boot] Failed to play {gif_path}: {e}")
+        # Fallback: static logo if the GIF is missing or fails to decode
         logo_path = os.path.join("img", "logo.png")
         if os.path.exists(logo_path):
             logo_image = Image.open(logo_path).convert("RGBA")
             logo_image = logo_image.resize((whisplay.LCD_WIDTH, whisplay.LCD_HEIGHT), Image.LANCZOS)
             rgb565_data = ImageUtils.image_to_rgb565(logo_image, whisplay.LCD_WIDTH, whisplay.LCD_HEIGHT)
-            whisplay.set_backlight(100)
             whisplay.draw_image(0, 0, whisplay.LCD_WIDTH, whisplay.LCD_HEIGHT, rgb565_data)
 
     def render_frame(self, status, emoji, text, scroll_top, battery_level, battery_color):
@@ -134,7 +193,9 @@ class RenderThread(threading.Thread):
         if current_image_path not in [None, ""]:
             # Try to load image from path
             if current_image is not None:
-                rgb565_data = ImageUtils.image_to_rgb565(current_image, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT)
+                display_image = current_image.copy()
+                self.draw_image_hint(display_image)
+                rgb565_data = ImageUtils.image_to_rgb565(display_image, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT)
                 self.whisplay.draw_image(0, 0, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT, rgb565_data)
             elif os.path.exists(current_image_path):
                 try:
@@ -155,16 +216,22 @@ class RenderThread(threading.Thread):
                         image = image.crop((0, top, img_w, top + new_h))
                     image = image.resize((self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT), Image.LANCZOS)
                     current_image = image
-                    rgb565_data = ImageUtils.image_to_rgb565(image, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT)
+                    display_image = image.copy()
+                    self.draw_image_hint(display_image)
+                    rgb565_data = ImageUtils.image_to_rgb565(display_image, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT)
                     self.whisplay.draw_image(0, 0, self.whisplay.LCD_WIDTH, self.whisplay.LCD_HEIGHT, rgb565_data)
                 except Exception as e:
                     print(f"[Render] Failed to load image {current_image_path}: {e}")
             return False
         else:
             current_image = None
-            header_height = 88 + 10  # header + margin
+            compact_layout = current_status.lower() in {
+                "answering", "answering...", "thinking", "recognizing",
+                "confirm", "allowed", "denied", "error", "too short",
+            }
+            header_height = 52 if compact_layout else 98
             # create a black background image for header
-            image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, header_height), (0, 0, 0, 255))
+            image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, header_height), DEV_BG)
             draw = ImageDraw.Draw(image)
             
             clock_font_size = 24
@@ -181,7 +248,7 @@ class RenderThread(threading.Thread):
             progress_bar_height = 0
             if current_music_progress is not None:
                 progress_bar_height = 22
-                pb_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, progress_bar_height), (0, 0, 0, 255))
+                pb_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, progress_bar_height), DEV_BG)
                 pb_draw = ImageDraw.Draw(pb_image)
                 margin = 10
                 bar_w = self.whisplay.LCD_WIDTH - 2 * margin
@@ -206,19 +273,40 @@ class RenderThread(threading.Thread):
                 self.whisplay.draw_image(0, header_height, self.whisplay.LCD_WIDTH, progress_bar_height, ImageUtils.image_to_rgb565(pb_image, self.whisplay.LCD_WIDTH, progress_bar_height))
 
             # render main text area
-            approval_bar_height = 38 if current_approval_mode else 0
-            text_area_height = self.whisplay.LCD_HEIGHT - header_height - progress_bar_height - approval_bar_height
-            text_bg_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, text_area_height), (0, 0, 0, 255))
+            action_bar_height = 38 if (current_approval_mode or current_button_hint) else 0
+            text_area_height = self.whisplay.LCD_HEIGHT - header_height - progress_bar_height - action_bar_height
+            text_bg_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, text_area_height), DEV_BG)
             text_draw = ImageDraw.Draw(text_bg_image)
             animation_active = self.render_main_text(text_bg_image, text_area_height, text_draw, apply_tool_placeholders(text), current_scroll_speed)
             self.whisplay.draw_image(0, header_height + progress_bar_height, self.whisplay.LCD_WIDTH, text_area_height, ImageUtils.image_to_rgb565(text_bg_image, self.whisplay.LCD_WIDTH, text_area_height))
-            if current_approval_mode:
-                approval_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, approval_bar_height), (0, 0, 0, 255))
+            if action_bar_height:
+                approval_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, action_bar_height), DEV_BG)
                 approval_draw = ImageDraw.Draw(approval_image)
-                self.render_approval_actions(approval_image, approval_draw)
-                self.whisplay.draw_image(0, self.whisplay.LCD_HEIGHT - approval_bar_height, self.whisplay.LCD_WIDTH, approval_bar_height, ImageUtils.image_to_rgb565(approval_image, self.whisplay.LCD_WIDTH, approval_bar_height))
+                self.render_button_hint(approval_image, approval_draw)
+                self.whisplay.draw_image(0, self.whisplay.LCD_HEIGHT - action_bar_height, self.whisplay.LCD_WIDTH, action_bar_height, ImageUtils.image_to_rgb565(approval_image, self.whisplay.LCD_WIDTH, action_bar_height))
 
-            return animation_active
+            header_motion_active = self._motion_for_status(status) is not None
+            caret_active = status.strip().lower() in ("answering", "answering...")
+            return animation_active or header_motion_active or caret_active
+
+    def draw_image_hint(self, image):
+        if not current_button_hint:
+            return
+        draw = ImageDraw.Draw(image, "RGBA")
+        font = ImageFont.truetype(self.font_path, 12)
+        bbox = font.getbbox(current_button_hint)
+        text_w = bbox[2] - bbox[0]
+        bar_h = 28
+        draw.rectangle(
+            (0, image.height - bar_h, image.width, image.height),
+            fill=(0, 0, 0, 180),
+        )
+        draw.text(
+            ((image.width - text_w) // 2, image.height - 21),
+            current_button_hint,
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
 
         
 
@@ -247,6 +335,7 @@ class RenderThread(threading.Thread):
         global current_scroll_top, current_scroll_sync_char_end
         global current_scroll_sync_duration_ms, current_scroll_sync_target_top
         global current_scroll_sync_speed, current_scroll_sync_hold_until
+        global current_status, current_accent_color
         """Render main text content, wrap lines according to screen width, only display currently visible part"""
         if not text:
             self.pending_auto_scroll_after_hold = False
@@ -311,19 +400,33 @@ class RenderThread(threading.Thread):
             visible_height = 0
             for line, _ in display_lines:
                 visible_height += self.line_item_height(line, line_height)
-            show_text_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, render_y + visible_height), (0, 0, 0, 255))
+            show_text_image = Image.new("RGBA", (self.whisplay.LCD_WIDTH, render_y + visible_height), DEV_BG)
             show_text_draw = ImageDraw.Draw(show_text_image)
             for line, _ in display_lines:
                 item_height = self.line_item_height(line, line_height)
                 if self.is_tool_tag_line(line):
                     self.draw_tool_tag(show_text_draw, line.get("label", ""), int(line.get("count", 1)), line.get("elapsed", ""), 10, render_y, self.whisplay.LCD_WIDTH - 20, item_height)
                 else:
-                    TextUtils.draw_mixed_text(show_text_draw, show_text_image, str(line), font, (10, render_y))
+                    TextUtils.draw_mixed_text(show_text_draw, show_text_image, str(line), font, (10, render_y), fill=DEV_TEXT)
                 render_y += item_height
             # Update cache image
             self.text_cache_image = show_text_image
         # Draw text_cache_image to main_text_image
         main_text_image.paste(self.text_cache_image, (0, -int(current_scroll_top)), self.text_cache_image)
+
+        # Streaming caret: a blinking bar right after the last visible line
+        # while TTS is actively speaking the answer — same "still live" cue as
+        # rabbitOS's on-screen transcript, reusing the text-delta pipeline
+        # that already exists (no new protocol field needed).
+        if current_status.strip().lower() in ("answering", "answering...") and display_lines:
+            last_line, _ = display_lines[-1]
+            if not self.is_tool_tag_line(last_line) and int(time.time() * 1.4) % 2 == 0:
+                last_item_height = self.line_item_height(last_line, line_height)
+                caret_line_img = TextUtils.get_line_img(str(last_line), font, DEV_TEXT)
+                caret_x = 10 + caret_line_img.width + 3
+                caret_top = self.text_cache_image.height - last_item_height - int(current_scroll_top) + 2
+                caret_bottom = caret_top + line_height - 4
+                draw.line([(caret_x, caret_top), (caret_x, caret_bottom)], fill=current_accent_color or ACCENT_IDLE, width=2)
 
         # Update scroll position
         if current_scroll_sync_speed is not None and current_scroll_sync_target_top is not None:
@@ -483,6 +586,8 @@ class RenderThread(threading.Thread):
         return lines
 
     def draw_tool_tag(self, draw, label, count, elapsed, x, y, max_width, line_height):
+        global current_accent_color
+        accent = current_accent_color or ACCENT_IDLE
         tag_font = self.tool_tag_font
         bbox = tag_font.getbbox(label)
         text_w = bbox[2] - bbox[0]
@@ -503,50 +608,161 @@ class RenderThread(threading.Thread):
         tag_y = y + TOOL_TAG_MARGIN_Y + max(0, (inner_h - tag_h) // 2)
         draw.rounded_rectangle(
             [x, tag_y, x + tag_w, tag_y + tag_h],
-            radius=6,
-            fill=TOOL_TAG_BG,
+            radius=tag_h // 2,
+            fill=_mix(accent, DEV_SURFACE, 0.72) + (255,),
         )
         content_w = text_w + suffix_gap + suffix_w
         text_x = x + (tag_w - content_w) // 2
         text_y = tag_y + (tag_h - text_h) // 2 - bbox[1]
-        draw.text((text_x, text_y), label, font=tag_font, fill=TOOL_TAG_FG)
+        draw.text((text_x, text_y), label, font=tag_font, fill=DEV_TEXT)
         if suffix_text:
             suffix_x = text_x + text_w + suffix_gap
-            draw.text((suffix_x, text_y), suffix_text, font=tag_font, fill=TOOL_TAG_COUNT_FG)
+            draw.text((suffix_x, text_y), suffix_text, font=tag_font, fill=accent)
 
     def request_render(self):
         self.render_event.set()
                 
 
+    def paint_header_background(self, image, draw, accent, compact):
+        """Vertical gradient wash (state accent -> DEV_BG) plus a thin signal
+        bar at the very top edge. Cached per (height, accent) since the accent
+        only changes when the app sends a new LED color, not every frame."""
+        height = image.height
+        cache_key = (height, accent)
+        cached = self._header_bg_cache.get(cache_key)
+        if cached is None:
+            top_color = _mix(accent, DEV_SURFACE, 0.22)
+            fade_h = max(1, int(height * 0.78))
+            grad = Image.new("RGB", (1, height), DEV_BG[:3])
+            for y in range(fade_h):
+                t = y / max(1, fade_h - 1)
+                grad.putpixel((0, y), _mix(top_color, DEV_BG[:3], t))
+            cached = grad.resize((image.width, height))
+            if len(self._header_bg_cache) > 16:
+                self._header_bg_cache.clear()
+            self._header_bg_cache[cache_key] = cached
+        image.paste(cached, (0, 0))
+        bar_h = 2 if compact else 3
+        draw.rectangle([0, 0, image.width, bar_h], fill=accent)
+
+    def draw_status_chip(self, draw, text, x, y, accent):
+        if not text:
+            return 0
+        font = self.status_chip_font
+        bbox = font.getbbox(text)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+        pad_x, pad_y = 9, 4
+        dot_r = 3
+        dot_gap = 6
+        chip_w = dot_r * 2 + dot_gap + text_w + pad_x * 2
+        chip_h = text_h + pad_y * 2
+        draw.rounded_rectangle([x, y, x + chip_w, y + chip_h], radius=chip_h // 2, fill=accent)
+        dot_cx = x + pad_x + dot_r
+        dot_cy = y + chip_h // 2
+        draw.ellipse(
+            [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
+            fill=STATUS_CHIP_FG,
+        )
+        text_x = dot_cx + dot_r + dot_gap
+        text_y = y + pad_y - bbox[1]
+        draw.text((text_x, text_y), text, font=font, fill=STATUS_CHIP_FG)
+        return chip_h
+
+    def _motion_for_status(self, status):
+        key = (status or "").strip().lower()
+        if key == "idle":
+            return "pulse-slow"
+        if key in ("listening", "detecting"):
+            return "pulse"
+        if key in ("thinking", "tool calling", "recognizing"):
+            return "spin"
+        return None
+
+    def get_emoji_glow(self, accent):
+        cached = self._emoji_glow_cache.get(accent)
+        if cached is not None:
+            return cached
+        size = 72
+        core = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        d = ImageDraw.Draw(core)
+        r = 14
+        d.ellipse([size // 2 - r, size // 2 - r, size // 2 + r, size // 2 + r], fill=accent + (150,))
+        glow = core.filter(ImageFilter.GaussianBlur(9))
+        if len(self._emoji_glow_cache) > 12:
+            self._emoji_glow_cache.clear()
+        self._emoji_glow_cache[accent] = glow
+        return glow
+
+    def draw_emoji_effects(self, image, center, accent, status):
+        """Soft glow behind every emoji, plus a breathing ring (idle/listening)
+        or a spinning arc (thinking) — all driven by wall-clock time so the
+        pace is independent of the actual achieved frame rate."""
+        cx, cy = center
+        glow = self.get_emoji_glow(accent)
+        gw, gh = glow.size
+        image.paste(glow, (cx - gw // 2, cy - gh // 2), glow)
+
+        motion = self._motion_for_status(status)
+        if motion == "spin":
+            draw = ImageDraw.Draw(image, "RGBA")
+            radius = 15
+            angle = (time.time() * 360.0 / SPIN_PERIOD) % 360
+            bbox = [cx - radius, cy - radius, cx + radius, cy + radius]
+            draw.arc(bbox, angle, angle + 130, fill=accent + (255,), width=2)
+        elif motion in ("pulse", "pulse-slow"):
+            period = PULSE_PERIOD_SLOW if motion == "pulse-slow" else PULSE_PERIOD
+            max_alpha = 90 if motion == "pulse-slow" else 170
+            patch_r = 34
+            patch = Image.new("RGBA", (patch_r * 2, patch_r * 2), (0, 0, 0, 0))
+            pdraw = ImageDraw.Draw(patch)
+            for phase in (0.0, 0.5):
+                frac = ((time.time() / period) + phase) % 1.0
+                alpha = int(max_alpha * (1 - frac))
+                if alpha <= 0:
+                    continue
+                r = 10 + (0.5 + 0.9 * frac) * 14
+                pdraw.ellipse(
+                    [patch_r - r, patch_r - r, patch_r + r, patch_r + r],
+                    outline=accent + (alpha,), width=2,
+                )
+            image.paste(patch, (cx - patch_r, cy - patch_r), patch)
+
     def render_header(self, image, draw, status, emoji, battery_level, battery_color):
         global current_status, current_emoji, current_battery_level, current_battery_color
-        global current_terminal_text
+        global current_terminal_text, current_accent_color
         global status_font_size, emoji_font_size, battery_font_size
-        
-        status_font = self.status_font
-        emoji_font = self.emoji_font
+
         battery_font = self.battery_font
-
         image_width = self.whisplay.LCD_WIDTH
-
-        ascent_status, _ = status_font.getmetrics()
-        ascent_emoji, _ = emoji_font.getmetrics()
+        compact = image.height < 80
+        emoji_font = self.emoji_font_compact if compact else self.emoji_font
+        accent = current_accent_color or ACCENT_IDLE
 
         top_height = status_font_size + emoji_font_size + 20
 
-        # Draw status centered
-        status_bbox = status_font.getbbox(current_status)
-        status_w = status_bbox[2] - status_bbox[0]
-        TextUtils.draw_mixed_text(draw, image, current_status, status_font, (whisplay.CornerHeight, 0))
+        self.paint_header_background(image, draw, accent, compact)
+
+        # Status chip (pill), top-left — replaces the old full-width centered label.
+        chip_left = max(self.whisplay.CornerHeight, 10)
+        chip_top = 7
+        chip_h = self.draw_status_chip(draw, current_status, chip_left, chip_top, accent)
 
         # Keep the emoji centered normally. While a command is running, use the
-        # XiaoZhi layout: emoji on the left and terminal output beside it.
+        # XiaoZhi layout: emoji on the left (below the chip, so the two never
+        # overlap) with terminal output beside it.
+        if current_terminal_text and compact:
+            emoji_font = self.emoji_font_compact_terminal
         emoji_bbox = emoji_font.getbbox(current_emoji)
         emoji_w = emoji_bbox[2] - emoji_bbox[0]
         emoji_x = (image_width - emoji_w) // 2
         if current_terminal_text:
             emoji_x = self.whisplay.CornerHeight
-        emoji_y = status_font_size + 8
+            emoji_y = chip_top + chip_h + 3
+        else:
+            emoji_y = 27 if compact else status_font_size + 8
+        emoji_center = (emoji_x + emoji_w // 2, emoji_y + emoji_font.size // 2)
+        self.draw_emoji_effects(image, emoji_center, accent, current_status)
         TextUtils.draw_mixed_text(draw, image, current_emoji, emoji_font, (emoji_x, emoji_y))
         if current_terminal_text:
             terminal_x = emoji_x + emoji_w + TERMINAL_MARGIN_X
@@ -557,7 +773,7 @@ class RenderThread(threading.Thread):
                 emoji_y + 1,
                 image_width - terminal_x - TERMINAL_MARGIN_X,
             )
-        
+
         # Draw battery icon
         status_icon_context = {
             "battery_level": battery_level,
@@ -616,7 +832,7 @@ class RenderThread(threading.Thread):
 
         if battery_level is not None:
             icons.append(BatteryStatusIcon(battery_level, battery_color, battery_font, status_font_size))
-        if context.get("wifi_signal_level"):
+        if context.get("wifi_signal_level") is not None:
             icons.append(WifiStatusIcon(status_font_size, context.get("wifi_signal_level")))
         if context.get("vpn_connected"):
             icons.append(WireguardStatusIcon(status_font_size))
@@ -644,32 +860,27 @@ class RenderThread(threading.Thread):
             icon.render(draw, icon_x, icon_y)
             cursor_x = icon_x - icon_gap
 
-    def render_approval_actions(self, image, draw):
+    def render_button_hint(self, image, draw):
         width, height = image.size
         font = ImageFont.truetype(self.font_path, 12)
-        allow_color = (48, 209, 88, 255)
-        deny_color = (255, 69, 58, 255)
         text_color = (235, 242, 247, 255)
         draw.line([(10, 0), (width - 10, 0)], fill=(38, 38, 38, 255), width=1)
-
-        allow_x = 20
-        deny_x = width // 2 + 12
-        cy = height // 2 + 1
-        dot_r = 5
-        draw.ellipse(
-            [allow_x, cy - dot_r, allow_x + dot_r * 2, cy + dot_r],
-            fill=allow_color,
-        )
-        draw.text((allow_x + 16, cy - 8), "Allow", font=font, fill=text_color)
-
-        pill_w = 22
-        pill_h = 10
-        draw.rounded_rectangle(
-            [deny_x, cy - pill_h // 2, deny_x + pill_w, cy + pill_h // 2],
-            radius=pill_h // 2,
-            fill=deny_color,
-        )
-        draw.text((deny_x + pill_w + 8, cy - 8), "Denied", font=font, fill=text_color)
+        hint = current_button_hint or ("Tap: deny   Hold: allow" if current_approval_mode else "")
+        bbox = font.getbbox(hint)
+        text_w = bbox[2] - bbox[0]
+        draw.text(((width - text_w) // 2, 8), hint, font=font, fill=text_color)
+        if current_approval_mode and current_approval_progress >= 0:
+            track_x, track_y, track_w, track_h = 16, height - 7, width - 32, 3
+            draw.rounded_rectangle(
+                [track_x, track_y, track_x + track_w, track_y + track_h],
+                radius=1, fill=(55, 55, 55, 255),
+            )
+            fill_w = int(track_w * min(1.0, max(0.0, current_approval_progress)))
+            if fill_w:
+                draw.rounded_rectangle(
+                    [track_x, track_y, track_x + fill_w, track_y + track_h],
+                    radius=1, fill=(current_accent_color or ACCENT_IDLE) + (255,),
+                )
 
     def run(self):
         frame_interval = 1 / self.fps
@@ -694,7 +905,8 @@ def update_display_data(status=None, emoji=None, text=None,
                   scroll_speed=None, scroll_sync=None, battery_level=None, battery_color=None, image_path=None,
                   network_connected=None, vpn_connected=None, rag_icon_visible=None, image_icon_visible=None, transaction_id=None,
                   wifi_signal_level=None, tool_placeholders=None,
-                  music_progress=None, music_duration_ms=None, approval_mode=None, terminal_text=None):
+                  music_progress=None, music_duration_ms=None, approval_mode=None,
+                  approval_progress=None, button_hint=None, terminal_text=None, accent_color=None):
     global current_status, current_emoji, current_text, current_battery_level
     global current_terminal_text
     global current_tool_placeholders
@@ -705,7 +917,8 @@ def update_display_data(status=None, emoji=None, text=None,
     global current_network_connected, current_vpn_connected, current_rag_icon_visible, current_image_icon_visible, current_transaction_id
     global current_wifi_signal_level
     global current_music_progress, current_music_duration_ms
-    global current_approval_mode
+    global current_approval_mode, current_approval_progress, current_button_hint
+    global current_accent_color
     global render_thread
 
     next_text = text
@@ -801,6 +1014,7 @@ def update_display_data(status=None, emoji=None, text=None,
         current_terminal_text = next_terminal_text
     current_battery_level = battery_level if battery_level is not None else current_battery_level
     current_battery_color = battery_color if battery_color is not None else current_battery_color
+    current_accent_color = accent_color if accent_color is not None else current_accent_color
     current_image_path = image_path if image_path is not None else current_image_path
     if music_progress is not None:
         current_music_progress = music_progress if music_progress >= 0 else None
@@ -808,6 +1022,10 @@ def update_display_data(status=None, emoji=None, text=None,
         current_music_duration_ms = music_duration_ms if music_duration_ms > 0 else None
     if approval_mode is not None:
         current_approval_mode = bool(approval_mode)
+    if approval_progress is not None:
+        current_approval_progress = float(approval_progress)
+    if button_hint is not None:
+        current_button_hint = str(button_hint or "")
     if render_thread is not None:
         render_thread.request_render()
 
@@ -915,21 +1133,25 @@ def handle_client(client_socket, addr, whisplay):
                     music_progress = content.get("music_progress", None)
                     music_duration_ms = content.get("music_duration_ms", None)
                     approval_mode = content.get("approval_mode", None)
+                    approval_progress = content.get("approval_progress", None)
+                    button_hint = content.get("button_hint", None)
                     capture_image_path = content.get("capture_image_path", None)
                     trigger_camera_capture = content.get("camera_capture", None)
                     # boolean to enable camera mode
                     set_camera_mode = content.get("camera_mode", None)
 
+                    rgb255_tuple = None
                     if rgbled:
                         rgb255_tuple = ColorUtils.get_rgb255_from_any(rgbled)
-                        whisplay.set_rgb_fade(*rgb255_tuple, duration_ms=500)
-                    
+                        if rgb255_tuple is not None:
+                            whisplay.set_rgb_fade(*rgb255_tuple, duration_ms=500)
+
                     if battery_color:
                         battery_tuple = ColorUtils.get_rgb255_from_any(battery_color)
                     else:
                         battery_tuple = None
                         
-                    if brightness:
+                    if brightness is not None:
                         whisplay.set_backlight(brightness)
                         
                     if capture_image_path is not None:
@@ -965,7 +1187,8 @@ def handle_client(client_socket, addr, whisplay):
                             (rag_icon_visible is not None) or (image_icon_visible is not None) or (scroll_sync is not None) or \
                             (tool_placeholders is not None) or \
                             (music_progress is not None) or (music_duration_ms is not None) or (approval_mode is not None) or \
-                            (terminal_text is not None):
+                            (approval_progress is not None) or (button_hint is not None) or \
+                            (terminal_text is not None) or (rgb255_tuple is not None):
                         update_display_data(status=status, emoji=emoji,
                                      text=text, text_delta=text_delta, scroll_speed=scroll_speed, scroll_sync=scroll_sync,
                                      battery_level=battery_level, battery_color=battery_tuple,
@@ -979,7 +1202,10 @@ def handle_client(client_socket, addr, whisplay):
                                                  music_progress=music_progress,
                                                  music_duration_ms=music_duration_ms,
                                                  approval_mode=approval_mode,
-                                                 terminal_text=terminal_text)
+                                                 approval_progress=approval_progress,
+                                                 button_hint=button_hint,
+                                                 terminal_text=terminal_text,
+                                                 accent_color=rgb255_tuple)
 
                     client_socket.send(b"OK\n")
                     if response_to_client:
